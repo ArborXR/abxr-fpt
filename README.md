@@ -116,7 +116,7 @@ Steps:
 1. **Create the file in the portal,** on the Enrollment page of the group the devices should join. A file made at the organization level leaves devices without a group.
    - A self-hosted server offers one type, "HTC VIVE Business Device Management System". It's the plain enrollment data and works for any device.
    - A "Meta Horizon managed services" file works too: the tool reads the enrollment data inside it.
-2. **Download it,** and keep it like a password: anyone who has it can enroll devices into the group until the file is deleted in the portal. Delete it when you're done. The tool never prints the token, and it hands it to the client over adb rather than leaving it on the device.
+2. **Download it,** and keep it like a password: anyone who has it can enroll devices into the group until the file is deleted in the portal. Delete it when you're done. The tool never prints the token and doesn't leave it on the device, but it passes it to the client on the adb command line, where other users of the same computer could see it while a device enrolls: run it on a computer only you use.
 3. **Get the client APK** and pass it with `--client`, or put it in the client folder: there's no package to take it from. For a self-hosted server with its own certificate authority, use a client that supports self-hosted servers; an older client can't trust the server.
 4. **Connect each device to a network that reaches the server** (Wi-Fi), turn on USB debugging, and make sure no account is signed in, so the client can become device owner.
 5. **Run it:**
@@ -130,6 +130,8 @@ For each device, the tool:
 3. Wipes the client's data if it was already installed, so it enrolls into the file's group.
 4. Sends the client `BootstrapViaEnrollmentToken` and follows each step of the enrollment in the client's log: fetching the server's certificate authority, enrolling, enrolled.
 5. Reports the device done only when the client says it enrolled.
+
+Meta Quest headsets enrolled through HMS are refused in this mode: move them between groups with a configuration package (see [Meta Quest with HMS](#meta-quest-with-hms-start-to-finish)).
 
 When it fails, the log says why:
 - **"The server's certificate authority doesn't match the enrollment file's fingerprint":** the file is for another server, or something between the device and the server answered.

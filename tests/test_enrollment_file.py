@@ -38,6 +38,11 @@ class ParseEnrollmentFileTest(unittest.TestCase):
         self.assertEqual(TOKEN, enrollment.token)
         self.assertEqual(URL, enrollment.url)
 
+    def test_server_is_the_host_and_port_without_a_user_or_password(self):
+        enrollment = parse_enrollment_file(json.dumps({"token": TOKEN, "url": "https://svc:pa55@app.example.internal:8443/self-enroll"}))
+        self.assertEqual("app.example.internal:8443", enrollment.server())
+        self.assertNotIn("pa55", enrollment.describe())
+
     def test_token_is_trimmed(self):
         self.assertEqual(TOKEN, parse_enrollment_file(json.dumps({"token": f"  {TOKEN}\n"})).token)
 
@@ -52,6 +57,8 @@ class ParseEnrollmentFileTest(unittest.TestCase):
             "url not http": json.dumps({"token": TOKEN, "url": "ftp://app.example.internal"}),
             "url without a host": json.dumps({"token": TOKEN, "url": "https://"}),
             "url not a string": json.dumps({"token": TOKEN, "url": 5}),
+            "url with a bad port": json.dumps({"token": TOKEN, "url": "https://app.example.internal:abc/self-enroll"}),
+            "url with no host": json.dumps({"token": TOKEN, "url": "https://user@/self-enroll"}),
             "short fingerprint": json.dumps({"token": TOKEN, "caCertificateSha256": "abcd"}),
             "fingerprint not hex": json.dumps({"token": TOKEN, "caCertificateSha256": "zz" * 32}),
         }

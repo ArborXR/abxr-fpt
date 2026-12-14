@@ -202,6 +202,14 @@ def enroll_device(device, enrollment, client_apk, args, log):
         log(f"Using ArborXR client APK {client_apk.path} (version {client_apk.version})")
         check_headset_free_space(device, client_apk.path.stat().st_size, args, log, what="the client")
 
+        # HMS headsets move groups with a configuration package (README: Meta Quest with HMS); enrolling them from a
+        # file isn't tested. Refuse before anything on the headset changes.
+        is_hms = device.is_hms()
+        if is_hms:
+            raise DeviceEnrollException(f"{device} is enrolled through Meta Horizon managed services (HMS). Provision it with a configuration package instead of an enrollment file.")
+        if is_hms is None:
+            log("Couldn't tell whether this headset is enrolled through HMS.")
+
         # The same client setup as a package, without a launcher. On a failure, clean up like the Device Setup App.
         progress = SetupProgress()
         try:
@@ -209,12 +217,6 @@ def enroll_device(device, enrollment, client_apk, args, log):
                 progress.step = "disabling-sleep"
                 device.set_quest_sleep_enabled(False)
                 device.set_quest_guardian_enabled(False)
-
-            is_hms = device.is_hms()
-            if is_hms:
-                log("Enrolled through Meta Horizon managed services (HMS).")
-            elif is_hms is None:
-                log("Couldn't tell whether this headset is enrolled through HMS.")
 
             prepare_client(device, client_apk, None, operator_chose_client=True, progress=progress)
         except DeviceClientDowngradeException:

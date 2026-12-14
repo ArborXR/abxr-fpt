@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import shlex
 import sys
 import tempfile
 import time
@@ -16,7 +17,7 @@ except ImportError:
     sys.modules["abxr.apk"] = types.SimpleNamespace(get_package_name=lambda path: None)
 
 from abxr import provision  # noqa: E402
-from abxr.device import ClientCommandTimeout, Device, DeviceClientDowngradeException, DeviceEnrollException, DeviceInstallException  # noqa: E402
+from abxr.device import ClientCommandNotTaken, ClientCommandTimeout, Device, DeviceClientDowngradeException, DeviceEnrollException, DeviceInstallException  # noqa: E402
 from abxr.device_commands import BootstrapViaEnrollmentToken  # noqa: E402
 from abxr.device_policy import describe_enrollment_state, parse_command_state  # noqa: E402
 from abxr.enrollment_file import EnrollmentFile  # noqa: E402
@@ -168,17 +169,32 @@ class DeviceEnrollTest(unittest.TestCase):
         self.assertIn("without a result", str(raised.exception))
 
     def test_handing_over_is_retried_with_a_client_restart(self):
-        self.submit_errors = [Exception("No services match"), Exception("No services match")]
+        self.submit_errors = [ClientCommandNotTaken("No services match"), ClientCommandNotTaken("No services match")]
         self.enroll(FakeWait([SUCCEEDED]))
         self.assertEqual(3, len(self.submitted))
         self.assertEqual(2, self.device.start_client_app.call_count)
 
     def test_gives_up_handing_over_after_four_tries(self):
-        self.submit_errors = [Exception("No services match")] * 4
+        self.submit_errors = [ClientCommandNotTaken("No services match")] * 4
         with self.assertRaises(DeviceEnrollException) as raised:
             self.enroll(FakeWait([SUCCEEDED]))
         self.assertIn("didn't take the enrollment", str(raised.exception))
         self.assertEqual(4, len(self.submitted))
+
+    def test_a_command_the_client_took_is_never_sent_again(self):
+        # Taken, but with no id to follow: a second command would be a second enrollment.
+        self.submit_errors = [Exception("AdbService took the command but didn't report a command id.")]
+        with self.assertRaises(DeviceEnrollException) as raised:
+            self.enroll(FakeWait([SUCCEEDED]))
+        self.assertIn("didn't report a command id", str(raised.exception))
+        self.assertEqual(1, len(self.submitted))
+        self.device.start_client_app.assert_not_called()
+
+    def test_judged_by_the_last_state_not_the_last_line(self):
+        self.enroll(FakeWait([ENROLLING, SUCCEEDED, "Bootstrap finished"]))
+        with self.assertRaises(DeviceEnrollException) as raised:
+            self.enroll(FakeWait([NOT_PINNED, "Bootstrap finished"]))
+        self.assertIn("fingerprint", str(raised.exception))
 
     def test_losing_the_log_is_a_failure(self):
         def wait(command_id, timeout_seconds, on_message=None):
@@ -190,15 +206,39 @@ class DeviceEnrollTest(unittest.TestCase):
 
 
 class SubmitClientCommandTest(unittest.TestCase):
-    def test_refused_command_is_reported_without_the_token(self):
+    def submit(self, command, stdout):
         device = make_device()
         device._start_adb_service = mock.Mock()
+        answer = mock.Mock(returncode=0, stdout=stdout, stderr="")
+        with mock.patch("abxr.device.subprocess.run", return_value=answer) as run:
+            try:
+                device._submit_client_command(command)
+                return run, None
+            except Exception as e:
+                return run, e
+
+    def test_refused_command_is_reported_without_the_token(self):
         command = BootstrapViaEnrollmentToken(TOKEN, URL, FINGERPRINT)
-        echoed = mock.Mock(returncode=0, stdout=f"No services match: {json.dumps(command.to_dict())}", stderr="")
-        with mock.patch("abxr.device.subprocess.run", return_value=echoed), self.assertRaises(Exception) as raised:
-            device._submit_client_command(command)
-        self.assertIn("didn't take the command", str(raised.exception))
-        self.assertNotIn(TOKEN, str(raised.exception))
+        command_json = json.dumps(command.to_dict())
+        for echoed in (command_json, shlex.quote(command_json)):
+            with self.subTest(echoed[:1]):
+                _, error = self.submit(command, f"No services match: {echoed}")
+                self.assertIsInstance(error, ClientCommandNotTaken)
+                self.assertIn("didn't take the command", str(error))
+                self.assertNotIn(TOKEN, str(error))
+
+    def test_the_command_reaches_the_device_shell_as_one_argument(self):
+        # adb runs it through the device's shell: a quote in an enrollment file can't end the argument early.
+        command = BootstrapViaEnrollmentToken("tok'en", "https://x.internal/'; reboot; '", FINGERPRINT)
+        run, _ = self.submit(command, "")
+        shell_argument = run.call_args.args[0][-1]
+        self.assertEqual([json.dumps(command.to_dict())], shlex.split(shell_argument))
+
+    def test_adb_service_not_starting_is_not_taken(self):
+        device = make_device()
+        device._start_adb_service = mock.Mock(side_effect=Exception("Failed to start the client's AdbService."))
+        with self.assertRaises(ClientCommandNotTaken):
+            device._submit_client_command(BootstrapViaEnrollmentToken(TOKEN))
 
 
 class FakeLogcat:
@@ -250,9 +290,10 @@ class FakeApk:
 
 
 class FakeHeadset:
-    def __init__(self, client_version=None, quest=False, free=10 * 1024 ** 3, install_error=None, enroll_error=None):
+    def __init__(self, client_version=None, quest=False, free=10 * 1024 ** 3, install_error=None, enroll_error=None, hms=False):
         self.client_version = client_version
         self.quest = quest
+        self.hms = hms
         self.free = free
         self.install_error = install_error
         self.enroll_error = enroll_error
@@ -268,7 +309,7 @@ class FakeHeadset:
         return False
 
     def is_hms(self):
-        return False
+        return self.hms
 
     def free_space_bytes(self):
         self.calls.append("free_space")
@@ -354,6 +395,11 @@ class EnrollDeviceTest(unittest.TestCase):
         headset = FakeHeadset(free=1)
         self.assertEqual((False, "Headset full"), self.enroll(headset))
         self.assertEqual(["free_space"], headset.calls)
+
+    def test_hms_headset_is_refused_before_anything_changes(self):
+        headset = FakeHeadset(client_version="2026.48.0", quest=True, hms=True)
+        self.assertEqual((False, "Enroll failed"), self.enroll(headset))
+        self.assertEqual(["free_space", ("sleep", True), ("guardian", True)], headset.calls)
 
     def test_space_check_can_be_skipped(self):
         self.args.skip_space_check = True

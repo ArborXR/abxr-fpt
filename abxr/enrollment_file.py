@@ -37,7 +37,11 @@ class EnrollmentFile:
 
     def server(self):
         """Where devices enroll, for the log: the URL's host, or ArborXR's cloud when the file has no URL."""
-        return urlparse(self.url).netloc if self.url else "ArborXR (cloud)"
+        if not self.url:
+            return "ArborXR (cloud)"
+        # The host and port only: a url can carry a user and password.
+        parsed = urlparse(self.url)
+        return f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
 
     def describe(self):
         pinned = ", certificate authority pinned" if self.ca_certificate_sha256 else ""
@@ -45,6 +49,17 @@ class EnrollmentFile:
 
     def __repr__(self):
         return f"EnrollmentFile(path={self.path.name}, server={self.server()})"
+
+
+def _is_http_url(url):
+    if not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url)
+        parsed.port  # raises on a port that isn't a number
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
 
 
 def parse_enrollment_file(text, path="enrollment file"):
@@ -68,8 +83,7 @@ def parse_enrollment_file(text, path="enrollment file"):
 
     url = data.get("url")
     if url is not None:
-        parsed = urlparse(url) if isinstance(url, str) else None
-        if not parsed or parsed.scheme not in ("http", "https") or not parsed.netloc:
+        if not _is_http_url(url):
             raise EnrollmentFileError(f"{path}: url should be the portal's http(s) enrollment address.")
 
     ca_certificate_sha256 = data.get("caCertificateSha256")
