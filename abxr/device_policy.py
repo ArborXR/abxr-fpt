@@ -63,6 +63,15 @@ def parse_service_result(dumpsys_output):
     return None if "ERROR" in result else result
 
 
+def is_command_refused(dumpsys_output):
+    """Whether `dumpsys activity service` shows the client didn't take a command: AdbService isn't running ("No
+    services match") or answered with an ERROR. Anything else that can't be read may have reached the client."""
+    if "No services match" in dumpsys_output:
+        return True
+    match = _SERVICE_RESULT.search(dumpsys_output)
+    return bool(match and "ERROR" in match.group("output"))
+
+
 def parse_command_id(service_result):
     """The command id AdbService reports for an accepted command ("... TAG: <id>"), or None."""
     if "TAG: " not in service_result:

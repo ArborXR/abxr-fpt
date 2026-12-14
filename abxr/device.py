@@ -19,7 +19,7 @@ from abxr.apk import get_package_name
 
 from abxr.configuration_package import AbxrClientApk, ConfigurationPackage
 from abxr.device_commands import BootstrapViaEnrollmentToken, BootstrapViaJsonFile, WipeClient
-from abxr.device_policy import CLIENT_ADMIN_RECEIVER, CLIENT_PACKAGE_NAME, FINISHED_SUPER_TYPES, describe_enrollment_state, is_client_admin, is_downgrade_error, parse_command_id, parse_command_progress, parse_command_state, parse_device_owner, parse_is_hms, parse_service_result
+from abxr.device_policy import CLIENT_ADMIN_RECEIVER, CLIENT_PACKAGE_NAME, FINISHED_SUPER_TYPES, describe_enrollment_state, is_client_admin, is_command_refused, is_downgrade_error, parse_command_id, parse_command_progress, parse_command_state, parse_device_owner, parse_is_hms, parse_service_result
 from abxr.disk_space import parse_df_available_bytes, require_free_space
 
 # Same components the Device Setup App uses (device repo, Core/Configuration.fs and SetupApp.Core/Configuration.fs).
@@ -57,8 +57,8 @@ class DeviceEnrollException(Exception):
     pass
 
 class ClientCommandNotTaken(Exception):
-    """The client's AdbService didn't take a command (it isn't running yet, or answered with an error), so handing
-    it over again is safe."""
+    """The client's AdbService didn't take a command (it isn't running yet, or answered with an ERROR), so handing
+    it over again is safe. Any other failure to hand one over may have reached the client."""
 
 class ClientCommandTimeout(Exception):
     """A client command didn't finish in time. last_message is the last state it logged, or None."""
@@ -549,25 +549,35 @@ class Device:
 
     def _submit_client_command(self, command):
         """Hand a command to the client's AdbService once. Returns AdbService's answer and the command's id, which
-        the client logs the command's states under. Raises ClientCommandNotTaken when the client didn't take it, and
-        a plain Exception when it took it but gave no id."""
+        the client logs the command's states under. Raises ClientCommandNotTaken only when the client shows it didn't
+        take the command, and a plain Exception when it may have (adb failed, or the answer can't be read)."""
         command_json = json.dumps(command.to_dict())
         # adb runs this through the device's shell. Quote it for that shell: an enrollment file's url and token go
         # into it as they are.
         shell_argument = shlex.quote(command_json)
+
+        def scrub(text):
+            # Errors quote adb and the client, which can echo the command and its token.
+            text = text.replace(shell_argument, repr(command)).replace(command_json, repr(command))
+            redact = getattr(command, "redact", None)
+            return redact(text) if redact else text
+
         try:
             self._start_adb_service()
         except Exception as e:
-            raise ClientCommandNotTaken(str(e))
+            raise ClientCommandNotTaken(scrub(str(e)))
         proc = subprocess.run(["adb", "-s", self.serial, "shell", "dumpsys", "activity", "service", CLIENT_ADB_SERVICE, shell_argument], capture_output=True, text=True)
+        output = scrub(f"{proc.stdout}{proc.stderr}")
+        if proc.returncode:
+            raise Exception(f"adb failed handing over the command, so it may have reached the client. {output}")
         result = parse_service_result(proc.stdout)
         if result is None:
-            # Not the command itself: it can hold a token.
-            output = f"{proc.stdout}{proc.stderr}".replace(shell_argument, repr(command)).replace(command_json, repr(command))
-            raise ClientCommandNotTaken(f"AdbService didn't take the command. {output}")
+            if is_command_refused(proc.stdout):
+                raise ClientCommandNotTaken(f"AdbService didn't take the command. {output}")
+            raise Exception(f"AdbService's answer couldn't be read, so the command may have reached the client. {output}")
         command_id = parse_command_id(result)
         if not command_id:
-            raise Exception(f"AdbService took the command but didn't report a command id. {result}")
+            raise Exception(f"AdbService took the command but didn't report a command id. {scrub(result)}")
         return result, command_id
 
     def enroll(self, enrollment, timeout_seconds=ENROLL_TIMEOUT_SECONDS):

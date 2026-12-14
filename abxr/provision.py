@@ -156,10 +156,11 @@ def failure_result(error, log):
     return False, reason
 
 
-def finish_headset(device, timer, log):
-    """After every headset, whatever happened: Quest sleep and Guardian back on, and how long it took."""
+def finish_headset(device, timer, log, restore_quest=True):
+    """After every headset, whatever happened: Quest sleep and Guardian back on (unless restore_quest is False: this
+    run never turned them off), and how long it took."""
     try:
-        if device.is_quest():
+        if restore_quest and device.is_quest():
             device.set_quest_sleep_enabled(True)
             device.set_quest_guardian_enabled(True)
     except Exception as e:
@@ -198,6 +199,7 @@ def enroll_device(device, enrollment, client_apk, args, log):
     with the file's token, then wait until it reports that it enrolled. Nothing else is loaded. Returns (ok, short
     failure reason), like provision_device."""
     timer = time.time()
+    quest_paused = False
     try:
         log(f"Using ArborXR client APK {client_apk.path} (version {client_apk.version})")
         check_headset_free_space(device, client_apk.path.stat().st_size, args, log, what="the client")
@@ -215,6 +217,7 @@ def enroll_device(device, enrollment, client_apk, args, log):
         try:
             if device.is_quest():
                 progress.step = "disabling-sleep"
+                quest_paused = True
                 device.set_quest_sleep_enabled(False)
                 device.set_quest_guardian_enabled(False)
 
@@ -239,7 +242,8 @@ def enroll_device(device, enrollment, client_apk, args, log):
         return failure_result(e, log)
 
     finally:
-        finish_headset(device, timer, log)
+        # A headset refused before setup started leaves as it came.
+        finish_headset(device, timer, log, restore_quest=quest_paused)
 
 
 def check_computer_space(packages, args):
