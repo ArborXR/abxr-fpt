@@ -33,6 +33,9 @@ class BootstrapViaEnrollmentToken:
     enrollment itself under this command, so unlike BootstrapViaJsonFile its result says whether the device enrolled.
     The token is never shown: the client logs it hidden, and repr() leaves it out."""
 
+    # Errors about this command never quote adb or the client, which can echo any part of it.
+    carries_secret = True
+
     def __init__(self, token, url=None, ca_certificate_sha256=None):
         self.token = token
         self.url = url
@@ -40,14 +43,6 @@ class BootstrapViaEnrollmentToken:
 
     def __repr__(self):
         return f"BootstrapViaEnrollmentToken(url={redact_url(self.url) if self.url else None})"
-
-    def redact(self, text):
-        """text with the token, and any user and password in the url, taken out: for errors that quote the client."""
-        if self.token:
-            text = text.replace(self.token, "<token>")
-        if self.url:
-            text = text.replace(self.url, redact_url(self.url))
-        return text
 
     def to_dict(self):
         command_input = {"token": {"secretValue": self.token}}

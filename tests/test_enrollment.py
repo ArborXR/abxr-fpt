@@ -18,8 +18,8 @@ except ImportError:
 
 from abxr import provision  # noqa: E402
 from abxr.device import ClientCommandNotTaken, ClientCommandTimeout, Device, DeviceClientDowngradeException, DeviceEnrollException, DeviceInstallException  # noqa: E402
-from abxr.device_commands import BootstrapViaEnrollmentToken  # noqa: E402
-from abxr.device_policy import describe_enrollment_state, is_command_refused, parse_command_state  # noqa: E402
+from abxr.device_commands import BootstrapViaEnrollmentToken, WipeClient  # noqa: E402
+from abxr.device_policy import describe_enrollment_state, parse_command_state, refusal_reason  # noqa: E402
 from abxr.enrollment_file import EnrollmentFile  # noqa: E402
 from abxr.log import log  # noqa: E402
 
@@ -227,12 +227,20 @@ class SubmitClientCommandTest(unittest.TestCase):
             with self.subTest(echoed[:1]):
                 _, error = self.submit(command, f"No services match: {echoed}")
                 self.assertIsInstance(error, ClientCommandNotTaken)
-                self.assertIn("didn't take the command", str(error))
+                self.assertIn("isn't running", str(error))
                 self.assertNotIn(TOKEN, str(error))
 
     def test_taken_command_returns_its_id(self):
         _, error = self.submit(BootstrapViaEnrollmentToken(TOKEN), SERVICE_ANSWER.format("TAG: abc"))
         self.assertIsNone(error)
+
+    def test_a_tag_is_followed_whatever_adbs_exit_code(self):
+        # The client took it: its id is the only way to follow the enrollment.
+        device = make_device()
+        device._start_adb_service = mock.Mock()
+        answer = mock.Mock(returncode=1, stdout=SERVICE_ANSWER.format("TAG: abc"), stderr="warning")
+        with mock.patch("abxr.device.subprocess.run", return_value=answer):
+            self.assertEqual("abc", device._submit_client_command(BootstrapViaEnrollmentToken(TOKEN))[1])
 
     def test_only_a_clear_refusal_is_not_taken(self):
         # Only these mean the client didn't get the command, so handing it over again can't enroll twice.
@@ -249,24 +257,43 @@ class SubmitClientCommandTest(unittest.TestCase):
                 self.assertIsNotNone(error)
                 self.assertNotIsInstance(error, ClientCommandNotTaken)
 
-    def test_errors_quoting_the_client_never_show_the_token_or_a_url_password(self):
+    def test_errors_about_an_enrollment_never_quote_adb_or_the_client(self):
         url = "https://svc:pa55@app.example.internal/self-enroll"
         command = BootstrapViaEnrollmentToken(TOKEN, url)
-        # The client's deserialization error quotes part of the input, not the whole command.
-        partial = f'ERROR: Failed deserializing single argument\nJSON input: ..."token":{{"secretValue":"{TOKEN}"}},"url":"{url}"...'
-        for stdout, returncode in ((SERVICE_ANSWER.format(partial), 0), (partial, 1), (SERVICE_ANSWER.format(f"TAG-less {TOKEN} {url}"), 0)):
-            with self.subTest(returncode=returncode):
-                error = self.submit(command, stdout, returncode=returncode)[1]
-                self.assertNotIn(TOKEN, str(error))
-                self.assertNotIn("pa55", str(error))
+        # The client can echo any part of its input: whole, cut inside the token or the password, or escaped.
+        echoes = [
+            f'"token":{{"secretValue":"{TOKEN}"}},"url":"{url}"',
+            f'..."secretValue":"{TOKEN[:9]}',
+            '..."url":"https://svc:pa5',
+            json.dumps(TOKEN),
+        ]
+        for echo in echoes:
+            for stdout, returncode in (
+                (SERVICE_ANSWER.format(f"ERROR: Failed deserializing single argument\nJSON input: {echo}"), 0),
+                (echo, 1),
+                (SERVICE_ANSWER.format(f"no tag {echo}"), 0),
+            ):
+                with self.subTest(echo=echo[:12], returncode=returncode):
+                    error = str(self.submit(command, stdout, returncode=returncode, stderr=echo)[1])
+                    self.assertNotIn(TOKEN[:9], error)
+                    self.assertNotIn("pa5", error)
         self.assertNotIn("pa55", repr(command))
         self.assertIn("app.example.internal", repr(command))
 
-    def test_is_command_refused(self):
-        self.assertTrue(is_command_refused("No services match: xrdm.adb.AdbService"))
-        self.assertTrue(is_command_refused(SERVICE_ANSWER.format("ERROR: Must provide a single argument")))
-        self.assertFalse(is_command_refused(SERVICE_ANSWER.format("TAG: abc")))
-        self.assertFalse(is_command_refused(""))
+    def test_refusal_says_why_from_adb_services_own_line(self):
+        _, error = self.submit(BootstrapViaEnrollmentToken(TOKEN), SERVICE_ANSWER.format("ERROR: Rate limit exceeded - 1 per second"))
+        self.assertIn("AdbService refused it: ERROR: Rate limit exceeded - 1 per second", str(error))
+
+    def test_errors_about_other_commands_still_quote_adb(self):
+        _, error = self.submit(WipeClient(), "", returncode=1, stderr="error: device offline")
+        self.assertIn("adb exited with 1", str(error))
+        self.assertIn("device offline", str(error))
+
+    def test_refusal_reason(self):
+        self.assertEqual("AdbService isn't running yet", refusal_reason("No services match: xrdm.adb.AdbService"))
+        self.assertIn("ERROR: Must provide", refusal_reason(SERVICE_ANSWER.format("ERROR: Must provide a single argument")))
+        self.assertIsNone(refusal_reason(SERVICE_ANSWER.format("TAG: abc")))
+        self.assertIsNone(refusal_reason(""))
 
     def test_the_command_reaches_the_device_shell_as_one_argument(self):
         # adb runs it through the device's shell: a quote in an enrollment file can't end the argument early.

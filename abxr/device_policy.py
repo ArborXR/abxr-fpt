@@ -56,20 +56,29 @@ _SERVICE_RESULT = re.compile(r"(?m)^SERVICE.*(?:\r\n|[\r\n]).+Client:(?:\r\n|[\r
 def parse_service_result(dumpsys_output):
     """The client's answer to an AdbService command, or None when the service didn't answer (e.g. it isn't
     running yet, so dumpsys prints "No services match") or answered with an error."""
+    result = service_answer_line(dumpsys_output)
+    return None if result is None or "ERROR" in result else result
+
+
+def service_answer_line(dumpsys_output):
+    """The first line of AdbService's answer to a command ("TAG: <id>", or one of its fixed ERROR lines), or None
+    when there's no answer."""
     match = _SERVICE_RESULT.search(dumpsys_output)
     if not match or not match.group("output").strip():
         return None
-    result = match.group("output").strip()
-    return None if "ERROR" in result else result
+    return match.group("output").strip()
 
 
-def is_command_refused(dumpsys_output):
-    """Whether `dumpsys activity service` shows the client didn't take a command: AdbService isn't running ("No
-    services match") or answered with an ERROR. Anything else that can't be read may have reached the client."""
+def refusal_reason(dumpsys_output):
+    """Why `dumpsys activity service` shows the client didn't take a command, or None when it doesn't show that:
+    AdbService isn't running ("No services match"), or it answered with an ERROR. The reason quotes only
+    AdbService's own first answer line, never the command."""
     if "No services match" in dumpsys_output:
-        return True
-    match = _SERVICE_RESULT.search(dumpsys_output)
-    return bool(match and "ERROR" in match.group("output"))
+        return "AdbService isn't running yet"
+    answer = service_answer_line(dumpsys_output)
+    if answer and "ERROR" in answer:
+        return f"AdbService refused it: {answer}"
+    return None
 
 
 def parse_command_id(service_result):
