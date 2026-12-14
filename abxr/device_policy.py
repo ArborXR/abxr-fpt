@@ -34,6 +34,14 @@ def is_refused_for_accounts(dpm_output):
     return _ACCOUNTS_REFUSAL in dpm_output
 
 
+def is_dpm_failure(returncode, dpm_output):
+    """Whether `dpm set-device-owner` failed: a non-zero exit code or, without adb's shell protocol (exit code 0,
+    errors on stdout), an exception or error in its output and no "Success:"."""
+    if returncode:
+        return True
+    return "Success:" not in dpm_output and ("Exception" in dpm_output or "Error" in dpm_output)
+
+
 def is_client_admin(component):
     """Whether a device-owner component is our client's admin receiver, in either short or full form."""
     if not component or "/" not in component:
