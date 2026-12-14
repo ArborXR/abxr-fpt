@@ -5,6 +5,7 @@
 
 import queue
 import re
+import shlex
 import subprocess
 import threading
 import time
@@ -17,14 +18,18 @@ from abxr.log import log
 from abxr.apk import get_package_name
 
 from abxr.configuration_package import AbxrClientApk, ConfigurationPackage
-from abxr.device_commands import BootstrapViaJsonFile, WipeClient
-from abxr.device_policy import CLIENT_ADMIN_RECEIVER, CLIENT_PACKAGE_NAME, is_client_admin, is_downgrade_error, parse_command_id, parse_command_progress, parse_device_owner, parse_is_hms, parse_service_result
+from abxr.device_commands import BootstrapViaEnrollmentToken, BootstrapViaJsonFile, WipeClient
+from abxr.device_policy import CLIENT_ADMIN_RECEIVER, CLIENT_PACKAGE_NAME, FINISHED_SUPER_TYPES, describe_enrollment_state, is_client_admin, is_downgrade_error, parse_command_id, parse_command_progress, parse_command_state, parse_device_owner, parse_is_hms, parse_service_result, refusal_reason, service_answer_line
 from abxr.disk_space import parse_df_available_bytes, require_free_space
 
 # Same components the Device Setup App uses (device repo, Core/Configuration.fs and SetupApp.Core/Configuration.fs).
 CLIENT_FINISHING_ACTIVITY = f"{CLIENT_PACKAGE_NAME}/xrdm.app.client.FinishingActivity"
 CLIENT_ADB_SERVICE = "xrdm.adb.AdbService"
 CLIENT_SETTINGS_FILE = "/sdcard/Setup/settings.json"
+
+# How long to wait for a device to enroll from an enrollment file. The client retries an unreachable server for as
+# long as it takes, so this is how long to wait before reporting the device as not enrolled.
+ENROLL_TIMEOUT_SECONDS = 180
 
 # create custom exception for apk install failure
 class DeviceInstallException(Exception):
@@ -47,6 +52,20 @@ class DeviceGrantPermissionException(Exception):
 
 class DeviceWipeClientException(Exception):
     pass
+
+class DeviceEnrollException(Exception):
+    pass
+
+class ClientCommandNotTaken(Exception):
+    """The client's AdbService didn't take a command (it isn't running yet, or answered with an ERROR), so handing
+    it over again is safe. Any other failure to hand one over may have reached the client."""
+
+class ClientCommandTimeout(Exception):
+    """A client command didn't finish in time. last_message is the last state it logged, or None."""
+
+    def __init__(self, message, last_message=None):
+        super().__init__(message)
+        self.last_message = last_message
 
 
 
@@ -458,8 +477,9 @@ class Device:
         if proc.returncode or "error" in proc.stdout.lower():
             raise Exception(f"Failed to start the client's AdbService. {proc.stdout}{proc.stderr}")
 
-    def _wait_for_client_command(self, command_id, timeout_seconds):
-        """Follow the client's log for a command until it reports DONE, like the Device Setup App."""
+    def _wait_for_client_command(self, command_id, timeout_seconds, on_message=None):
+        """Follow the client's log for a command until it reports DONE, like the Device Setup App. Returns the last
+        message before DONE (the command's final state). on_message, when given, sees every message before DONE."""
         proc = subprocess.Popen(
             ["adb", "-s", self.serial, "logcat", "-v", "tag", "-b", "main", f"{command_id}:I", "*:S"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
@@ -479,6 +499,7 @@ class Device:
         threading.Thread(target=read_stdout, daemon=True).start()
         threading.Thread(target=read_stderr, daemon=True).start()
         deadline = time.time() + timeout_seconds
+        last_message = None
         try:
             while time.time() < deadline:
                 try:
@@ -496,8 +517,11 @@ class Device:
                 if message.startswith("ERROR"):
                     raise Exception(message)
                 if message == "DONE":
-                    return
-            raise Exception(f"Command {command_id} didn't finish within {timeout_seconds} s.")
+                    return last_message
+                last_message = message
+                if on_message:
+                    on_message(message)
+            raise ClientCommandTimeout(f"Command {command_id} didn't finish within {timeout_seconds} s.", last_message)
         finally:
             proc.kill()
             proc.wait()
@@ -507,7 +531,6 @@ class Device:
         service, check that it took the command, follow the log until the command reports DONE, and on failure retry
         3 more times, restarting the client in between. Right after an install the service isn't running yet, and
         dumpsys then exits 0 with "No services match"."""
-        command_json = json.dumps(command.to_dict())
         last_error = ""
         for attempt in range(4):
             if attempt:
@@ -517,19 +540,101 @@ class Device:
                 except DeviceConfigureException as e:
                     raise exception_class(f"The client on {self.serial} didn't complete {command}: {e}")
             try:
-                self._start_adb_service()
-                proc = subprocess.run(["adb", "-s", self.serial, "shell", "dumpsys", "activity", "service", CLIENT_ADB_SERVICE, f"'''{command_json}'''"], capture_output=True, text=True)
-                result = parse_service_result(proc.stdout)
-                if result is None:
-                    raise Exception(f"AdbService didn't take the command. {proc.stdout}{proc.stderr}")
-                command_id = parse_command_id(result)
-                if not command_id:
-                    raise Exception(f"AdbService didn't report a command id. {result}")
+                result, command_id = self._submit_client_command(command)
                 self._wait_for_client_command(command_id, timeout_seconds)
                 return result
             except Exception as e:
                 last_error = str(e)
         raise exception_class(f"The client on {self.serial} didn't complete {command}. {last_error}")
+
+    def _submit_client_command(self, command):
+        """Hand a command to the client's AdbService once. Goes by what the client shows, not adb's exit code:
+        - it took the command ("TAG: <id>"): returns its answer and the id it logs the command's states under;
+        - it didn't ("No services match", or an ERROR answer): raises ClientCommandNotTaken, and handing it over again
+          is safe;
+        - anything else: raises a plain Exception, since the command may have reached the client."""
+        command_json = json.dumps(command.to_dict())
+        # adb runs this through the device's shell. Quote it for that shell: an enrollment file's url and token go
+        # into it as they are.
+        shell_argument = shlex.quote(command_json)
+
+        try:
+            self._start_adb_service()
+        except Exception as e:
+            raise ClientCommandNotTaken(str(e))
+        proc = subprocess.run(["adb", "-s", self.serial, "shell", "dumpsys", "activity", "service", CLIENT_ADB_SERVICE, shell_argument], capture_output=True, text=True)
+
+        def output():
+            # adb and the client can echo any part of the command, so errors about one that carries a secret (an
+            # enrollment token) never quote them.
+            if getattr(command, "carries_secret", False):
+                return ""
+            text = f"{proc.stdout}{proc.stderr}".strip().replace(shell_argument, repr(command)).replace(command_json, repr(command))
+            return f" {text}" if text else ""
+
+        result = parse_service_result(proc.stdout)
+        command_id = parse_command_id(result) if result else None
+        if command_id:
+            return result, command_id
+        refusal = refusal_reason(proc.stdout)
+        if refusal:
+            raise ClientCommandNotTaken(f"{refusal}.{output()}")
+        if service_answer_line(proc.stdout):
+            raise Exception(f"AdbService took the command but didn't report a command id.{output()}")
+        exit_status = f"adb exited with {proc.returncode}" if proc.returncode else "AdbService's answer couldn't be read"
+        raise Exception(f"{exit_status}, so the command may have reached the client.{output()}")
+
+    def enroll(self, enrollment, timeout_seconds=ENROLL_TIMEOUT_SECONDS):
+        """Have the client enroll with an enrollment file's token, and wait until it reports that it enrolled.
+        Raises DeviceEnrollException with the reason when it didn't, or when it was still trying at the timeout (the
+        client keeps trying after that, so the device may still enroll). Each step goes to the log."""
+        command = BootstrapViaEnrollmentToken(enrollment.token, enrollment.url, enrollment.ca_certificate_sha256)
+
+        # Like run_client_command, retry handing the command over, restarting the client in between: right after an
+        # install AdbService may not be running yet. Retry only while the client hasn't taken it: once it has, it's
+        # enrolling, and a second command would be a second enrollment.
+        last_error = ""
+        for attempt in range(4):
+            if attempt:
+                time.sleep(1)
+                try:
+                    self.start_client_app()
+                except DeviceConfigureException as e:
+                    raise DeviceEnrollException(f"The client on {self.serial} didn't take the enrollment: {e}")
+            try:
+                _, command_id = self._submit_client_command(command)
+                break
+            except ClientCommandNotTaken as e:
+                last_error = str(e)
+            except Exception as e:
+                raise DeviceEnrollException(f"Couldn't follow the enrollment on {self.serial}: {e}")
+        else:
+            raise DeviceEnrollException(f"The client on {self.serial} didn't take the enrollment. {last_error}")
+
+        # Judge by the last state the client logged, not by whatever line came last.
+        last_state = None
+
+        def on_message(message):
+            nonlocal last_state
+            state = parse_command_state(message)
+            if state is None:
+                return
+            last_state = state
+            if state.get("superType") not in FINISHED_SUPER_TYPES:
+                log(f"Enrollment: {describe_enrollment_state(state)}")
+
+        try:
+            final = self._wait_for_client_command(command_id, timeout_seconds, on_message)
+        except ClientCommandTimeout:
+            last = f" Last step: {describe_enrollment_state(last_state)}" if last_state else ""
+            raise DeviceEnrollException(f"{self.serial} wasn't enrolled after {timeout_seconds} s; the client keeps trying, so it may still enroll.{last}")
+        except Exception as e:
+            raise DeviceEnrollException(f"Couldn't follow the enrollment on {self.serial}: {e}")
+
+        if last_state is None or last_state.get("superType") != "Succeeded":
+            reason = describe_enrollment_state(last_state) if last_state else f"the client ended without a result ({final!r})"
+            raise DeviceEnrollException(f"{self.serial} didn't enroll: {reason}")
+        log("Enrolled.")
 
     def wipe_client(self):
         log(f"Wiping client data on device {self.serial}...")

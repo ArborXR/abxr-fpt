@@ -20,11 +20,14 @@ from abxr.device import Device, \
                         DeviceSetDeviceOwnerException, \
                         DeviceGrantPermissionException, \
                         DeviceClientDowngradeException, \
-                        DeviceWipeClientException
+                        DeviceWipeClientException, \
+                        DeviceEnrollException, \
+                        ENROLL_TIMEOUT_SECONDS
 from abxr.client_setup import SetupProgress, clean_up_after_failure, prepare_client
 from abxr.device_policy import is_older_firmware
 from abxr.disk_space import NotEnoughSpaceError, check_headset_space, computer_space_message, format_size, headset_space_needed, temp_space_plan
 from abxr.display import display
+from abxr.enrollment_file import EnrollmentFileError, load_enrollment_file
 from abxr.version import version
 from abxr.station import Station, list_adb_devices
 
@@ -118,6 +121,7 @@ FAILURE_MESSAGES = [
     (DeviceGrantPermissionException, "Failed to grant client permissions", "Permission failed"),
     (DeviceSetDeviceOwnerException, "Failed to set device owner", "Owner failed"),
     (DeviceConfigureException, "Failed to configure device", "Configure failed"),
+    (DeviceEnrollException, "Failed to enroll", "Enroll failed"),
 ]
 
 
@@ -130,17 +134,116 @@ def headset_content_size(package, args):
     return size
 
 
-def check_headset_free_space(device, package, args, log):
-    """Before anything on the headset changes: stop when its storage can't hold the package."""
+def check_headset_free_space(device, content_bytes, args, log, what="this package"):
+    """Before anything on the headset changes: stop when its storage can't hold what this run puts on it."""
     if args.skip_space_check:
         return
     free = device.free_space_bytes()
     if free is None:
         log("Couldn't read the headset's free space; carrying on without the check.")
         return
-    content = headset_content_size(package, args)
-    log(f"Headset has {format_size(free)} free; this package needs {format_size(headset_space_needed(content))}.")
-    check_headset_space(free, content)
+    log(f"Headset has {format_size(free)} free; {what} needs {format_size(headset_space_needed(content_bytes))}.")
+    check_headset_space(free, content_bytes)
+
+
+def failure_result(error, log):
+    """(False, short reason for the FPD display) for a failed headset, after logging what went wrong."""
+    if isinstance(error, NotEnoughSpaceError):
+        log(str(error))
+        return False, error.short
+    message, reason = next(((text, short) for kind, text, short in FAILURE_MESSAGES if isinstance(error, kind)), ("Unhandled error", "Error"))
+    log(f"{message}: {error}")
+    return False, reason
+
+
+def finish_headset(device, timer, log, restore_quest=True):
+    """After every headset, whatever happened: Quest sleep and Guardian back on (unless restore_quest is False: this
+    run never turned them off), and how long it took."""
+    try:
+        if restore_quest and device.is_quest():
+            device.set_quest_sleep_enabled(True)
+            device.set_quest_guardian_enabled(True)
+    except Exception as e:
+        log(f"Couldn't turn sleep and Guardian back on: {e}")
+
+    elapsed = int(time.time() - timer)
+    log(f"Finished in {elapsed // 60}m {elapsed % 60}s")
+
+
+def get_enrollment_inputs(args):
+    """The enrollment file and the client APK for --enrollment-file, or exit 1 saying what's wrong. Both are checked
+    before any headset is touched. There's no package to take the client from, so a client APK is required."""
+    try:
+        enrollment = load_enrollment_file(args.enrollment_file)
+    except EnrollmentFileError as e:
+        print(f"Error: {e}")
+        display.write(["Bad enrollment file"])
+        exit(1)
+
+    try:
+        client_apk = get_client_apk_override(args)
+    except Exception as e:
+        print(f"Error loading the client APK: {e}")
+        display.write(["Client APK not found"])
+        exit(1)
+    if client_apk is None:
+        print(f"Error: enrolling with an enrollment file needs the ArborXR client APK. Pass --client, or put the APK in {CLIENT_OVERRIDE_PATH}.")
+        display.write(["No client APK"])
+        exit(1)
+
+    return enrollment, client_apk
+
+
+def enroll_device(device, enrollment, client_apk, args, log):
+    """Enroll one headset from an enrollment file: install the client, make it the device owner and have it enroll
+    with the file's token, then wait until it reports that it enrolled. Nothing else is loaded. Returns (ok, short
+    failure reason), like provision_device."""
+    timer = time.time()
+    quest_paused = False
+    try:
+        log(f"Using ArborXR client APK {client_apk.path} (version {client_apk.version})")
+        check_headset_free_space(device, client_apk.path.stat().st_size, args, log, what="the client")
+
+        # HMS headsets move groups with a configuration package (README: Meta Quest with HMS); enrolling them from a
+        # file isn't tested. Refuse before anything on the headset changes.
+        is_hms = device.is_hms()
+        if is_hms:
+            raise DeviceEnrollException(f"{device} is enrolled through Meta Horizon managed services (HMS). Provision it with a configuration package instead of an enrollment file.")
+        if is_hms is None:
+            log("Couldn't tell whether this headset is enrolled through HMS.")
+
+        # The same client setup as a package, without a launcher. On a failure, clean up like the Device Setup App.
+        progress = SetupProgress()
+        try:
+            if device.is_quest():
+                progress.step = "disabling-sleep"
+                quest_paused = True
+                device.set_quest_sleep_enabled(False)
+                device.set_quest_guardian_enabled(False)
+
+            prepare_client(device, client_apk, None, operator_chose_client=True, progress=progress)
+        except DeviceClientDowngradeException:
+            # Refused before the client changed.
+            raise
+        except Exception:
+            if progress.should_clean_up():
+                clean_up_after_failure(device, has_launcher=False)
+            raise
+
+        # Like a package's hand-off, no cleanup if enrolling fails: the client keeps trying, and a re-run wipes it and
+        # enrolls again.
+        device.enroll(enrollment, timeout_seconds=args.enroll_timeout)
+        complete_setup(device)
+
+        log("Provisioned.")
+        return True, None
+
+    except Exception as e:
+        return failure_result(e, log)
+
+    finally:
+        # A headset refused before setup started leaves as it came.
+        finish_headset(device, timer, log, restore_quest=quest_paused)
 
 
 def check_computer_space(packages, args):
@@ -181,7 +284,7 @@ def provision_device(device, package, args, log):
                 operator_chose_client = client_override is not None or args.force_upgrade
                 log(f"Using ArborXR client APK {client_apk.path} (version {client_apk.version})")
 
-            check_headset_free_space(device, package, args, log)
+            check_headset_free_space(device, headset_content_size(package, args), args, log)
 
             # The Device Setup App's setup steps (InstallDependencies). On a failure, clean up like it does.
             progress = SetupProgress()
@@ -221,27 +324,13 @@ def provision_device(device, package, args, log):
         log("Provisioned.")
         return True, None
 
-    except NotEnoughSpaceError as e:
-        log(str(e))
-        return False, e.short
-
     except Exception as e:
-        message, reason = next(((text, short) for kind, text, short in FAILURE_MESSAGES if isinstance(e, kind)), ("Unhandled error", "Error"))
-        log(f"{message}: {e}")
-        return False, reason
+        return failure_result(e, log)
 
     finally:
         if package is not None:
             package.close()
-        try:
-            if device.is_quest():
-                device.set_quest_sleep_enabled(True)
-                device.set_quest_guardian_enabled(True)
-        except Exception as e:
-            log(f"Couldn't turn sleep and Guardian back on: {e}")
-
-        elapsed = int(time.time() - timer)
-        log(f"Finished in {elapsed // 60}m {elapsed % 60}s")
+        finish_headset(device, timer, log)
 
 
 def provision(args):
@@ -249,32 +338,47 @@ def provision(args):
     print(f"Version: {version}")
     display.write(["ArborXR", "Field Provisioning", f"Version: {version}"], wait=5)
 
-    packages = get_configuration_packages(args)
-    if len(packages) == 0:
-        print("No configuration packages found.")
-        display.write("No configuration packages found.")
-        if args.once:
-            exit(1)
-
-    check_computer_space(packages, args)
-
-    def run(serial, log):
+    def load_device(serial, log):
         # Right after a headset appears, getprop can still come back empty. Give it a few seconds before failing.
         for _ in range(5):
             device = Device(serial)
             if device.model_name:
-                break
+                return device
             time.sleep(1)
-        else:
-            log("adb didn't report the headset's model. Replug it.")
-            return False, "No model"
+        log("adb didn't report the headset's model. Replug it.")
+        return None
 
-        package = get_configuration_package_for_device(device, packages)
-        if package is None:
-            log(f"No configuration package for device model {device.model_name}.")
-            return False, "No package"
-        log(f"Using configuration package {package.path.name}")
-        return provision_device(device, package, args, log)
+    if args.enrollment_file:
+        # Every headset plugged in gets the same enrollment, whatever its model.
+        enrollment, client_apk = get_enrollment_inputs(args)
+        print(f"Enrollment file {enrollment.describe()}")
+
+        def run(serial, log):
+            device = load_device(serial, log)
+            if device is None:
+                return False, "No model"
+            return enroll_device(device, enrollment, client_apk, args, log)
+    else:
+        packages = get_configuration_packages(args)
+        if len(packages) == 0:
+            print("No configuration packages found.")
+            display.write("No configuration packages found.")
+            if args.once:
+                exit(1)
+
+        check_computer_space(packages, args)
+
+        def run(serial, log):
+            device = load_device(serial, log)
+            if device is None:
+                return False, "No model"
+
+            package = get_configuration_package_for_device(device, packages)
+            if package is None:
+                log(f"No configuration package for device model {device.model_name}.")
+                return False, "No package"
+            log(f"Using configuration package {package.path.name}")
+            return provision_device(device, package, args, log)
 
     station = Station(run, max_parallel=args.max_parallel, only_serial=args.device_serial)
     print(f"Provisioning up to {args.max_parallel} headsets at a time. " + ("Press Ctrl+C to stop." if not args.once else ""))
@@ -318,9 +422,11 @@ def provision(args):
         exit(130)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="ArborXR Field Provisioning Tools")
     parser.add_argument("-p", "--config-package", help="Path to configuration packages", type=str)
+    parser.add_argument("-e", "--enrollment-file", help="Enroll with this enrollment file from the ArborXR portal instead of a configuration package: only the client, no apps or files. Needs --client.", type=str)
+    parser.add_argument("--enroll-timeout", help=f"With --enrollment-file: seconds to wait for each headset to enroll (default {ENROLL_TIMEOUT_SECONDS})", type=int, default=ENROLL_TIMEOUT_SECONDS)
     parser.add_argument("-o", "--package-only", help="Only install configuration package do not provision", action="store_true")
     parser.add_argument("-c", "--client", help="Path to client APK for override", type=str)
     parser.add_argument("-s", "--device-serial", help="Serial number of device to provision (implies --once)", type=str)
@@ -329,14 +435,27 @@ def main():
     parser.add_argument("-n", "--max-parallel", help="How many headsets to provision at once (default 8)", type=int, default=8)
     parser.add_argument("--once", help="Provision the headsets connected now, then exit", action="store_true")
     parser.add_argument("--skip-space-check", help="Don't check the headset's free space (e.g. when re-provisioning a headset that already has this content)", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.device_serial:
         args.once = True
     if args.max_parallel < 1:
         parser.error("--max-parallel must be at least 1")
+    if args.enrollment_file:
+        if args.config_package:
+            parser.error("--enrollment-file and --config-package can't be used together")
+        if args.package_only:
+            parser.error("--enrollment-file and --package-only can't be used together: an enrollment file has no package")
+    if args.enroll_timeout < 1:
+        parser.error("--enroll-timeout must be at least 1")
+    return parser, args
 
-    if not Path(ASSETS_PATH).exists():
+
+def main():
+    parser, args = parse_args()
+
+    # An enrollment file and its --client are given on the command line, so they don't need the assets folder.
+    if not args.enrollment_file and not Path(ASSETS_PATH).exists():
         parser.print_usage()
         print(f"Error: ABXR_ASSETS_PATH is not set to a valid path: {ASSETS_PATH}")
         exit(1)

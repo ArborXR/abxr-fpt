@@ -1,12 +1,13 @@
 # ArborXR Field Provisioning Tools
 
-`abxr-provision` loads an ArborXR configuration package onto Android headsets over USB, from the command line. It does what the ArborXR Device Setup App does, step for step, and can run several headsets at once as an unattended station. It runs on a Windows, macOS or Linux computer, or on the ArborXR Field Provisioning Device (FPD). Everything goes over USB. The computer doesn't need to reach ArborXR.
+`abxr-provision` loads an ArborXR configuration package onto Android headsets over USB, from the command line. It does what the ArborXR Device Setup App does, step for step, and can run several headsets at once as an unattended station. It can also enroll devices with just an enrollment file from the portal, without a package. It runs on a Windows, macOS or Linux computer, or on the ArborXR Field Provisioning Device (FPD). Everything goes over USB. The computer doesn't need to reach ArborXR.
 
 ### Features
 - Provision new Android devices (XR, phone, tablet) with a configuration package built in the ArborXR portal.
 - Re-provision devices that already have the ArborXR client, including Meta Quest headsets enrolled through Meta Horizon managed services (HMS).
 - Provision several headsets at once in one process, as a station that keeps running.
 - Replace the ArborXR client with a newer build, or reinstall the same one.
+- Enroll devices with an enrollment file from the ArborXR portal instead of a package: any device model, no package to build, and it works with a self-hosted ArborXR server (see [Enrolling with an enrollment file](#enrolling-with-an-enrollment-file)).
 
 Only v2 configuration packages are supported. XRDM 1 packages are rejected; build a new package in the ArborXR portal.
 
@@ -15,6 +16,7 @@ Only v2 configuration packages are supported. XRDM 1 packages are rejected; buil
 - [Installing](#installing)
 - [Running the Provisioning Tool](#running-the-provisioning-tool)
 - [Meta Quest with HMS: start to finish](#meta-quest-with-hms-start-to-finish)
+- [Enrolling with an enrollment file](#enrolling-with-an-enrollment-file)
 - [How a headset is provisioned](#how-a-headset-is-provisioned)
 - [Disk space checks](#disk-space-checks)
 - [Limits](#limits)
@@ -81,6 +83,8 @@ abxr-provision --config-package <package.zip> --client <client.apk> --max-parall
 - `--force-upgrade`, `-f`: reinstall the client even when the versions match.
 - `--package-only`, `-o`: load the package onto a headset that's already set up, without touching the client.
 - `--list-connected-devices`, `-l`: list the headsets that are ready (authorized) and exit. With `--device-serial`, only that one.
+- `--enrollment-file`, `-e`: enroll with this enrollment file from the ArborXR portal instead of a configuration package. Needs a client APK (`--client` or the client folder). See [Enrolling with an enrollment file](#enrolling-with-an-enrollment-file).
+- `--enroll-timeout`: with `--enrollment-file`, how many seconds to wait for each headset to enroll (default 180).
 - `--skip-space-check`: don't check the headset's free space. Use it when re-provisioning a headset that already has this package's content: the check counts the whole package as new, so it can refuse a headset that would fit.
 
 ## Meta Quest with HMS: start to finish
@@ -98,6 +102,44 @@ Meta only enrolls a Quest into an MDM during its first-time setup, through Meta 
    - The tool loads the package over USB, and each headset moves into the final group with nothing left to download.
    - Developer mode turns off as the headset joins the final group.
 6. **Before packing,** check in the portal that the staging group is empty.
+
+## Enrolling with an enrollment file
+
+An enrollment file holds what a provisioning QR code carries: the enrollment token, the server's enrollment address and, for a self-hosted server, the fingerprint of its certificate authority. With one, `abxr-provision` installs only the client and has it enroll. Apps, files and the group's settings then come from the server over the network, as after a QR code enrollment.
+
+Use it when:
+- **No package fits the device.** A package is built for one device model, and the portal builds it only for models the client supports. An enrollment file works with any device: the server adds a model it doesn't know when the device enrolls.
+- **You only need devices enrolled.** There's no package to build or copy, and each device takes under a minute.
+- **The server is self-hosted.** The client fetches the server's certificate authority and trusts it only if it matches the file's fingerprint.
+
+Steps:
+1. **Create the file in the portal,** on the Enrollment page of the group the devices should join. A file made at the organization level leaves devices without a group.
+   - A self-hosted server offers one type, "HTC VIVE Business Device Management System". It's the plain enrollment data and works for any device.
+   - A "Meta Horizon managed services" file works too: the tool reads the enrollment data inside it.
+2. **Download it,** and keep it like a password: anyone who has it can enroll devices into the group until the file is deleted in the portal. Delete it when you're done. The tool never prints the token and doesn't leave it on the device, but it passes it to the client on the adb command line, where other users of the same computer could see it while a device enrolls: run it on a computer only you use.
+3. **Get the client APK** and pass it with `--client`, or put it in the client folder: there's no package to take it from. For a self-hosted server with its own certificate authority, use a client that supports self-hosted servers; an older client can't trust the server.
+4. **Connect each device to a network that reaches the server** (Wi-Fi), turn on USB debugging, and make sure no account is signed in, so the client can become device owner.
+5. **Run it:**
+   ```sh
+   abxr-provision --enrollment-file enrollment.json --client app.xrdm.client_2026.50.0.apk
+   ```
+
+For each device, the tool:
+1. Installs the client, or replaces it. A client on the device that's newer than `--client` is refused before anything changes.
+2. Starts the client and makes it the device owner, or confirms it already is.
+3. Wipes the client's data if it was already installed, so it enrolls into the file's group.
+4. Sends the client `BootstrapViaEnrollmentToken` and follows each step of the enrollment in the client's log: fetching the server's certificate authority, enrolling, enrolled.
+5. Reports the device done only when the client says it enrolled.
+
+Meta Quest headsets enrolled through HMS are refused in this mode: move them between groups with a configuration package (see [Meta Quest with HMS](#meta-quest-with-hms-start-to-finish)).
+
+When it fails, the log says why:
+- **"The server's certificate authority doesn't match the enrollment file's fingerprint":** the file is for another server, or something between the device and the server answered.
+- **"Can't reach the server yet":** the device's network can't reach the server's address. Check its Wi-Fi and that the server's name resolves on that network.
+- **"The server turned the enrollment down: HTTP 401":** the file was probably deleted in the portal. Download a new one.
+- **"wasn't enrolled after 180 s":** the client was still trying. It keeps trying after the tool gives up, so the device may still enroll; check the portal, or re-run it.
+
+A failed install or device-owner step is cleaned up as in [How a headset is provisioned](#how-a-headset-is-provisioned). A failed enrollment isn't: re-running the device wipes the client and enrolls it again.
 
 ## How a headset is provisioned
 
