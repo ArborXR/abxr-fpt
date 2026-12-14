@@ -12,6 +12,31 @@ class WipeClient:
         }
 
 
+class BootstrapViaEnrollmentToken:
+    """Enroll with an enrollment token, as a QR code or enrollment file does. The client reports each step of the
+    enrollment itself under this command, so unlike BootstrapViaJsonFile its result says whether the device enrolled.
+    The token is never shown: the client logs it hidden, and repr() leaves it out."""
+
+    def __init__(self, token, url=None, ca_certificate_sha256=None):
+        self.token = token
+        self.url = url
+        self.ca_certificate_sha256 = ca_certificate_sha256
+
+    def __repr__(self):
+        return f"BootstrapViaEnrollmentToken(url={self.url})"
+
+    def to_dict(self):
+        command_input = {"token": {"secretValue": self.token}}
+        if self.url:
+            command_input["url"] = self.url
+        if self.ca_certificate_sha256:
+            command_input["caCertificateSha256"] = self.ca_certificate_sha256
+        return {
+            "type": "BootstrapViaEnrollmentToken",
+            "input": command_input
+        }
+
+
 class BootstrapViaJsonFile:
     def __init__(self, file_location):
         self.file_location = file_location

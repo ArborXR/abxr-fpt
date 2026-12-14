@@ -2,8 +2,10 @@
 # Copyright (c) 2024-2025 ABXR Labs, Inc.
 # Released under the MIT License. See LICENSE file for details.
 #
-"""Parsing for the device-ownership and HMS checks, kept free of adb so it can be tested."""
+"""Parsing for the device-ownership and HMS checks and the client's command states, kept free of adb so it can be
+tested."""
 
+import json
 import re
 
 CLIENT_PACKAGE_NAME = "app.xrdm.client"
@@ -75,6 +77,75 @@ def parse_command_progress(logcat_line, command_id):
     if len(line) < 3 or not line[2:].startswith(command_id) or ":" not in line:
         return None
     return line[line.index(":") + 2:]
+
+
+def parse_command_state(message):
+    """A state the client logged for a command, as a dict with superType ("Succeeded", "Failed",
+    "TemporarilyFailing", ...), subType (the state's name) and data, or None for anything else, such as DONE."""
+    try:
+        state = json.loads(message)
+    except ValueError:
+        return None
+    if not isinstance(state, dict) or not isinstance(state.get("superType"), str):
+        return None
+    return state
+
+
+# How a command's run ended. Anything else is a step along the way.
+FINISHED_SUPER_TYPES = ("Succeeded", "Failed", "Canceled", "Abandoned", "Inapplicable")
+
+_ENROLLMENT_STEPS = {
+    "Started": "Starting.",
+    "FetchingCaCertificate": "Fetching the server's certificate authority.",
+    "WaitingForNetwork": "Waiting for the device to connect to a network.",
+    "Enrolling": "Enrolling.",
+    "Enrolled": "Enrolled; the client is finishing setup.",
+    "CaCertificateNotPinned": "The server's certificate authority doesn't match the enrollment file's fingerprint: the file is for another server, or something between the device and the server answered.",
+    "InvalidCaCertificatePin": "The enrollment file's certificate fingerprint isn't valid.",
+    "InaccessibleSerial": "The client couldn't read the device's serial number.",
+}
+
+
+def _short(value, limit=200):
+    text = value if isinstance(value, str) else json.dumps(value)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _http_issue_text(issue):
+    """A client HttpIssue in a few words: the status code for a response, the error otherwise."""
+    if not isinstance(issue, dict):
+        return _short(issue)
+    if "statusCode" in issue:
+        return f"HTTP {issue['statusCode']} from {issue.get('requestUrl', 'the server')}"
+    cause = issue.get("cause")
+    if isinstance(cause, dict):
+        return _short(cause.get("message") or cause.get("type") or cause)
+    return _short(cause if cause is not None else issue)
+
+
+def describe_enrollment_state(state):
+    """What a state of the client's BootstrapViaEnrollmentToken command means, for the log."""
+    super_type = state.get("superType")
+    sub_type = state.get("subType", "")
+    data = state.get("data") if isinstance(state.get("data"), dict) else {}
+
+    if super_type == "Succeeded":
+        return "Enrolled."
+    if sub_type in _ENROLLMENT_STEPS:
+        return _ENROLLMENT_STEPS[sub_type]
+    if sub_type in ("RetryingRequest", "RetryingCaCertificateRequest"):
+        return f"Can't reach the server yet, retrying: {_http_issue_text(data.get('issue'))}."
+    if sub_type == "RetryingAfterFailureReadingCaCertificate":
+        return f"Couldn't read the server's certificate authority, retrying (a captive portal, or the device's clock?): {_http_issue_text({'cause': data.get('cause')})}."
+    if sub_type == "PortalHasNoCaCertificate":
+        return f"The server didn't serve a certificate authority ({_http_issue_text(data.get('response'))}): it isn't the self-hosted server the file is for, or a proxy or captive portal answered."
+    if sub_type == "BadResponse":
+        response = data.get("response")
+        status = response.get("statusCode") if isinstance(response, dict) else None
+        hint = " The enrollment file may have been deleted in the portal." if status in (401, 403) else ""
+        return f"The server turned the enrollment down: {_http_issue_text(response)}.{hint}"
+    detail = f" {_short(data)}" if data else ""
+    return f"{super_type} {sub_type}.{detail}".replace(" .", ".")
 
 
 _RELEASE_VERSION = re.compile(r"^\d{4}\.\d+\.\d+$")
