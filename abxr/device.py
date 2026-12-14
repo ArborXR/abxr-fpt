@@ -19,7 +19,7 @@ from abxr.apk import get_package_name
 
 from abxr.configuration_package import AbxrClientApk, ConfigurationPackage
 from abxr.device_commands import BootstrapViaEnrollmentToken, BootstrapViaJsonFile, WipeClient
-from abxr.device_policy import CLIENT_ADMIN_RECEIVER, CLIENT_PACKAGE_NAME, FINISHED_SUPER_TYPES, describe_enrollment_state, is_client_admin, is_downgrade_error, parse_command_id, parse_command_progress, parse_command_state, parse_device_owner, parse_is_hms, parse_service_result, refusal_reason, service_answer_line
+from abxr.device_policy import CLIENT_ADMIN_RECEIVER, CLIENT_PACKAGE_NAME, FINISHED_SUPER_TYPES, describe_enrollment_state, is_client_admin, is_downgrade_error, is_dpm_failure, is_refused_for_accounts, parse_command_id, parse_command_progress, parse_command_state, parse_device_owner, parse_is_hms, parse_service_result, refusal_reason, service_answer_line
 from abxr.disk_space import parse_df_available_bytes, require_free_space
 
 # Same components the Device Setup App uses (device repo, Core/Configuration.fs and SetupApp.Core/Configuration.fs).
@@ -428,7 +428,9 @@ class Device:
             raise DeviceClientDowngradeException(f"Device {self.serial} has a newer {label} than {apk_path}. Remove the /client override or --force-upgrade.")
         raise DeviceInstallException(f"Failed to install {apk_path} on device {self.serial} - {proc.stderr}")
 
-    def set_device_owner(self):
+    def set_device_owner(self, after_removing_accounts=False):
+        """Make the client the device owner. An account blocks it: a Quest has its accounts removed and a VIVE Flow
+        its launcher toggled, then it's tried once more; anything else stops."""
         self.grant_client_permissions()
 
         owner = self.device_owner()
@@ -441,24 +443,35 @@ class Device:
             raise DeviceSetDeviceOwnerException(f"Device {self.serial} is managed by {owner}. Factory reset it, then enroll it (through HMS on Meta Quest) before provisioning.")
 
         proc = subprocess.run(["adb", "-s", self.serial, "shell", "dpm", "set-device-owner", CLIENT_ADMIN_RECEIVER], capture_output=True, text=True)
-        if proc.returncode:
-            if "Not allowed to set the device owner because there are already some accounts on the device" in proc.stderr:
-                if self.is_quest():
-                    self.force_stop_and_sleep("com.oculus.shellenv", 10.0)
-                    self.delete_quest_accounts()
-                    self.set_device_owner()
+        output = proc.stdout + proc.stderr
+        if is_refused_for_accounts(output):
+            accounts_error = DeviceSetDeviceOwnerException(
+                f"Device {self.serial} has an account signed in, so the ArborXR client can't become its device owner. "
+                "Remove every account from it (Settings, Accounts), or factory reset it and set it up without signing "
+                "in, then run it again."
+            )
+            # Only a Quest or a VIVE Flow can have its account dealt with here, and only once: if the account is still
+            # there, stop rather than try forever. Anything else would carry on without a device owner.
+            if after_removing_accounts or not (self.is_quest() or self.is_vive_flow()):
+                raise accounts_error
 
-                elif self.is_vive_flow():
-                    htcLauncherPackageName = "com.htc.vrs.launcher"
-
-                    self.set_package_enabled(htcLauncherPackageName, False)
-                    time.sleep(1)
-                    self.set_device_owner()
-                    self.set_package_enabled(htcLauncherPackageName, True)
-                    self.send_keycode_and_sleep(3, 0.0)
-
+            if self.is_quest():
+                self.force_stop_and_sleep("com.oculus.shellenv", 10.0)
+                self.delete_quest_accounts()
+                self.set_device_owner(after_removing_accounts=True)
             else:
-                raise DeviceSetDeviceOwnerException("Failed to set device owner." + proc.stderr)
+                htcLauncherPackageName = "com.htc.vrs.launcher"
+
+                # set_package_enabled is inverted (see it): False runs `pm enable`, True `pm disable-user`. The steps
+                # after the retry run only when it succeeds; if it fails, HTC's launcher stays enabled.
+                self.set_package_enabled(htcLauncherPackageName, False)
+                time.sleep(1)
+                self.set_device_owner(after_removing_accounts=True)
+                self.set_package_enabled(htcLauncherPackageName, True)
+                self.send_keycode_and_sleep(3, 0.0)
+
+        elif is_dpm_failure(proc.returncode, output):
+            raise DeviceSetDeviceOwnerException(f"Failed to set device owner. {output.strip()}")
 
     def start_client_app(self):
         """Start the client in the foreground, as the Device Setup App does before talking to it."""
