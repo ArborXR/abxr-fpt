@@ -462,13 +462,13 @@ class Device:
             else:
                 htcLauncherPackageName = "com.htc.vrs.launcher"
 
+                # set_package_enabled is inverted (see it): False runs `pm enable`, True `pm disable-user`. The steps
+                # after the retry run only when it succeeds; if it fails, HTC's launcher stays enabled.
                 self.set_package_enabled(htcLauncherPackageName, False)
                 time.sleep(1)
-                try:
-                    self.set_device_owner(after_removing_accounts=True)
-                finally:
-                    self.set_package_enabled(htcLauncherPackageName, True)
-                    self.send_keycode_and_sleep(3, 0.0)
+                self.set_device_owner(after_removing_accounts=True)
+                self.set_package_enabled(htcLauncherPackageName, True)
+                self.send_keycode_and_sleep(3, 0.0)
 
         elif is_dpm_failure(proc.returncode, output):
             raise DeviceSetDeviceOwnerException(f"Failed to set device owner. {output.strip()}")

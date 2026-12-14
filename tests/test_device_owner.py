@@ -72,14 +72,15 @@ class SetDeviceOwnerTest(unittest.TestCase):
         self.assertIn("has an account signed in", str(raised.exception))
         device.delete_quest_accounts.assert_called_once()
 
-    def test_vive_flow_whose_account_stays_stops_and_puts_its_launcher_back(self):
+    def test_vive_flow_whose_account_stays_stops_with_htcs_launcher_enabled(self):
+        # set_package_enabled is inverted: False runs `pm enable`. The disable after the retry runs only on success.
         device = make_device("VIVE Flow")
         device.set_package_enabled = mock.Mock()
         device.send_keycode_and_sleep = mock.Mock()
         with mock.patch("abxr.device.time.sleep"), self.assertRaises(DeviceSetDeviceOwnerException):
             self.set_owner(device, adb(0, stdout=ACCOUNTS), adb(0, stdout=ACCOUNTS))
-        self.assertEqual([mock.call("com.htc.vrs.launcher", False), mock.call("com.htc.vrs.launcher", True)], device.set_package_enabled.call_args_list)
-        device.send_keycode_and_sleep.assert_called_once()
+        self.assertEqual([mock.call("com.htc.vrs.launcher", False)], device.set_package_enabled.call_args_list)
+        device.send_keycode_and_sleep.assert_not_called()
 
     def test_quest_has_its_accounts_removed_and_tries_again(self):
         device = make_device("Quest 3")
