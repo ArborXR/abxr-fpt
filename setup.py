@@ -8,7 +8,7 @@ from setuptools import setup
 
 setup(
     name = 'abxrfpt',
-    version = '0.7.0',
+    # The version is set only in pyproject.toml, which setuptools applies over this file.
     packages = ['abxr'],
     python_requires = '>=3.9',
     entry_points = {
