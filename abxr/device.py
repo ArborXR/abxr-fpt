@@ -19,7 +19,7 @@ from abxr.apk import get_package_name
 
 from abxr.configuration_package import AbxrClientApk, ConfigurationPackage
 from abxr.device_commands import BootstrapViaEnrollmentToken, BootstrapViaJsonFile, WipeClient
-from abxr.device_policy import CLIENT_ADMIN_RECEIVER, CLIENT_PACKAGE_NAME, FINISHED_SUPER_TYPES, describe_enrollment_state, is_client_admin, is_downgrade_error, parse_command_id, parse_command_progress, parse_command_state, parse_device_owner, parse_is_hms, parse_service_result, refusal_reason, service_answer_line
+from abxr.device_policy import CLIENT_ADMIN_RECEIVER, CLIENT_PACKAGE_NAME, FINISHED_SUPER_TYPES, describe_enrollment_state, is_client_admin, is_downgrade_error, is_refused_for_accounts, parse_command_id, parse_command_progress, parse_command_state, parse_device_owner, parse_is_hms, parse_service_result, refusal_reason, service_answer_line
 from abxr.disk_space import parse_df_available_bytes, require_free_space
 
 # Same components the Device Setup App uses (device repo, Core/Configuration.fs and SetupApp.Core/Configuration.fs).
@@ -441,8 +441,9 @@ class Device:
             raise DeviceSetDeviceOwnerException(f"Device {self.serial} is managed by {owner}. Factory reset it, then enroll it (through HMS on Meta Quest) before provisioning.")
 
         proc = subprocess.run(["adb", "-s", self.serial, "shell", "dpm", "set-device-owner", CLIENT_ADMIN_RECEIVER], capture_output=True, text=True)
-        if proc.returncode:
-            if "Not allowed to set the device owner because there are already some accounts on the device" in proc.stderr:
+        refused_for_accounts = is_refused_for_accounts(proc.stdout + proc.stderr)
+        if proc.returncode or refused_for_accounts:
+            if refused_for_accounts:
                 if self.is_quest():
                     self.force_stop_and_sleep("com.oculus.shellenv", 10.0)
                     self.delete_quest_accounts()
@@ -456,6 +457,15 @@ class Device:
                     self.set_device_owner()
                     self.set_package_enabled(htcLauncherPackageName, True)
                     self.send_keycode_and_sleep(3, 0.0)
+
+                else:
+                    # Only a Quest or a VIVE Flow can have its account removed here. Anything else would carry on
+                    # without a device owner.
+                    raise DeviceSetDeviceOwnerException(
+                        f"Device {self.serial} has an account signed in, so the ArborXR client can't become its device "
+                        "owner. Remove every account from it (Settings, Accounts), or factory reset it and set it up "
+                        "without signing in, then run it again."
+                    )
 
             else:
                 raise DeviceSetDeviceOwnerException("Failed to set device owner." + proc.stderr)

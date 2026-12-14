@@ -24,6 +24,16 @@ def parse_device_owner(dumpsys_device_policy):
     return match.group("component") if match else None
 
 
+# What `dpm set-device-owner` says when an account is signed in (AOSP DevicePolicyManagerService).
+_ACCOUNTS_REFUSAL = "Not allowed to set the device owner because there are already some accounts on the device"
+
+
+def is_refused_for_accounts(dpm_output):
+    """Whether `dpm set-device-owner` refused because an account is signed in on the device. Checks stdout and
+    stderr together: without adb's shell protocol, errors arrive on stdout and the exit code is 0."""
+    return _ACCOUNTS_REFUSAL in dpm_output
+
+
 def is_client_admin(component):
     """Whether a device-owner component is our client's admin receiver, in either short or full form."""
     if not component or "/" not in component:

@@ -137,6 +137,7 @@ When it fails, the log says why:
 - **"The server's certificate authority doesn't match the enrollment file's fingerprint":** the file is for another server, or something between the device and the server answered.
 - **"Can't reach the server yet":** the device's network can't reach the server's address. Check its Wi-Fi and that the server's name resolves on that network.
 - **"The server turned the enrollment down: HTTP 401":** the file was probably deleted in the portal. Download a new one.
+- **"has an account signed in":** the client can't become the device owner. Remove the account, or factory reset the device and set it up without signing in.
 - **"wasn't enrolled after 180 s":** the client was still trying. It keeps trying after the tool gives up, so the device may still enroll; check the portal, or re-run it.
 
 A failed install or device-owner step is cleaned up as in [How a headset is provisioned](#how-a-headset-is-provisioned). A failed enrollment isn't: re-running the device wipes the client and enrolls it again.
@@ -148,7 +149,7 @@ The ArborXR Device Setup App is the source of truth, because customers use it to
 1. On a headset that already has the client, remove the launcher.
 2. Install the package's client and launcher. A refused downgrade is ignored, so a newer client on the headset is kept.
 3. Start the client.
-4. Grant `REQUEST_INSTALL_PACKAGES` and make the client the device owner. This is skipped when the client already owns the headset, as it always does after HMS enrollment. If another MDM owns it, the run stops: factory reset the headset and enroll it again.
+4. Grant `REQUEST_INSTALL_PACKAGES` and make the client the device owner. This is skipped when the client already owns the headset, as it always does after HMS enrollment. If an account is signed in, a Quest or VIVE Flow has it removed, and any other device stops: remove the account or factory reset it. If another MDM owns it, the run stops: factory reset the headset and enroll it again.
 5. Wipe the client's data if it was already installed, so it enrolls into the package's group.
 6. Install the apps and push the OBBs, files, videos and images to the Device Setup App's paths.
 7. Push `settings.json` to `/sdcard/Setup/` and send the client `BootstrapViaJsonFile`. The client applies the package's configurations, treats the content just loaded as installed, and enrolls with the package's token.
